@@ -57,6 +57,16 @@ class Identities(unittest.TestCase):
         )
         self.assertEqual(pilot.purl(npm_key), "pkg:npm/%40scope/package-name@1.0%2Bbuild")
 
+    def test_osv_query_uses_registry_name_not_lowercased_purl(self):
+        # OSV is case-sensitive for npm: pkg:npm/haraka@2.8.8 matches nothing,
+        # while the npm package "Haraka" 2.8.8 has two GHSA advisories.
+        self.assertEqual(pilot.osv_query(key("Haraka", "2.8.8", "NPM")),
+                         {"package": {"name": "Haraka", "ecosystem": "npm"}, "version": "2.8.8"})
+        self.assertEqual(pilot.osv_query(key("@scope/Package", "1.0+build", "NPM")),
+                         {"package": {"name": "@scope/Package", "ecosystem": "npm"}, "version": "1.0+build"})
+        self.assertEqual(pilot.osv_query(key("Some_Pkg.Name", "3.20.0", "PYPI")),
+                         {"package": {"name": "Some_Pkg.Name", "ecosystem": "PyPI"}, "version": "3.20.0"})
+
     def test_dependency_url_preserves_non_npm_canonicalization(self):
         pypi_key = key("Some_Pkg.Name", "3.20.0", "PYPI")
         self.assertEqual(
@@ -116,6 +126,8 @@ class Identities(unittest.TestCase):
         self.assertIn(deps_url, mock_http.calls)
         self.assertIn(meta_url, mock_http.calls)
         self.assertNotIn(lower_deps_url, mock_http.calls)
+        self.assertEqual(mock_http.payloads[osv_url]["queries"],
+                         [{"package": {"name": "JSONStream", "ecosystem": "npm"}, "version": "1.3.5"}])
         self.assertEqual(saved["projects"][0]["status"], "ok")
         self.assertIn("pkg:npm/jsonstream@1.3.5", saved["packages"])
         self.assertEqual(saved["packages"]["pkg:npm/jsonstream@1.3.5"]["key"]["name"], "JSONStream")
@@ -582,9 +594,12 @@ class MockHTTP:
     def __init__(self, responses):
         self.responses = responses
         self.calls = []
+        self.payloads = {}
 
     def json(self, url, payload=None):
         self.calls.append(url)
+        if payload is not None:
+            self.payloads[url] = payload
         return self.responses[url]
 
 
