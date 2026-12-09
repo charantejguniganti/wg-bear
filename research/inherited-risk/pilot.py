@@ -74,6 +74,11 @@ def purl(key):
     return f"pkg:{kind}/{name}@{quote(key['version'], safe='')}"
 
 
+def osv_query(key):
+    """OSV matches npm names case-sensitively, so query by registry name, not the lowercased pURL."""
+    return {"package": {"name": key["name"], "ecosystem": SYSTEMS[key["system"]][1]}, "version": key["version"]}
+
+
 def digest(value):
     return hashlib.sha256(value).hexdigest()
 
@@ -426,7 +431,7 @@ def collect(args):
     identifiers = sorted(packages)
     for offset in range(0, len(identifiers), 100):
         batch = identifiers[offset:offset + 100]
-        response = http.json("https://api.osv.dev/v1/querybatch", {"queries": [{"package": {"purl": identifier}} for identifier in batch]})
+        response = http.json("https://api.osv.dev/v1/querybatch", {"queries": [osv_query(packages[identifier]["key"]) for identifier in batch]})
         results = valid_osv_results(response, len(batch))
         for index, identifier in enumerate(batch):
             packages[identifier]["osv"] = {"status": "ok" if results is not None else "unknown",

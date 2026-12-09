@@ -23,8 +23,9 @@ cannot establish how common inherited risk is across either ecosystem.
 4. Generate native Syft JSON and CycloneDX SBOMs from those authentic metadata
    files. Record which graph identities were actually observed. Preserve registry
    version aliases, such as a registry answering `3.20.0` with version `3.20`.
-5. Retrieve available OpenSSF Scorecard results and query OSV for exact versioned
-   package URLs. Preserve the request, response bytes, timestamps and SHA-256
+5. Retrieve available OpenSSF Scorecard results and query OSV for each exact
+   package version by its registry name and ecosystem (not the pURL, whose npm
+   name is lowercased: OSV matches npm names case-sensitively). Preserve the request, response bytes, timestamps and SHA-256
    digests. When an initial lowercase GitHub Scorecard lookup returns HTTP 404,
    query `deps.dev` `GetProject` for `scorecard.repository.name` and, if the
    original casing differs, retry the Scorecard API once using that casing while
