@@ -719,6 +719,234 @@ def deduplicate_project_graphs(raw_projects):
     return unique + skipped_unnamed
 
 
+def coverage_ratio(numerator, denominator):
+    """Return numerator, denominator, and ratio (None when denominator is zero)."""
+    return {
+        "numerator": numerator,
+        "denominator": denominator,
+        "ratio": round(numerator / denominator, 6) if denominator else None,
+    }
+
+
+def canonical_coverage_repo(raw_repo):
+    """Canonicalize repository URLs (GitHub or host/owner/repo) to lowercase host/owner/repo."""
+    if not isinstance(raw_repo, str):
+        return None
+    text = raw_repo.strip()
+    if not text:
+        return None
+    for prefix in ("https://", "http://", "HTTPS://", "HTTP://"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+            break
+    text = text.rstrip("/")
+    text = re.sub(r"\.git$", "", text, flags=re.IGNORECASE).rstrip("/")
+    github = clean_github_repo(text)
+    if github is not None:
+        return github.lower()
+    if re.fullmatch(r"[^/\s?#]+/[^/\s?#]+/[^/\s?#]+", text):
+        return text.lower()
+    return None
+
+
+def package_ecosystem(package, identifier):
+    """Determine package ecosystem from versionKey without altering live SYSTEMS support."""
+    key = package.get("key") if isinstance(package, dict) else None
+    system = key.get("system") if isinstance(key, dict) else None
+    if isinstance(system, str) and system.strip():
+        return system.strip().upper()
+    if isinstance(identifier, str):
+        if identifier.startswith("pkg:pypi/"):
+            return "PYPI"
+        if identifier.startswith("pkg:npm/"):
+            return "NPM"
+        if identifier.startswith(("pkg:golang/", "pkg:go/")):
+            return "GO"
+    return "unknown"
+
+
+def summarize_coverage_subset(dep_purls, packages, normalized_cards):
+    """Compare package-version and unique-repository Scorecard coverage across three denominators."""
+    packages = packages if isinstance(packages, dict) else {}
+    normalized_cards = normalized_cards if isinstance(normalized_cards, dict) else {}
+    observed_count = len(dep_purls)
+    mapping_breakdown = {"mapped": 0, "ambiguous": 0, "unknown": 0}
+    mapped_count = 0
+    scored_pkg_count = 0
+    pkg_zero_scores = 0
+    pkg_unavailable_with_mapping = 0
+    pkg_unmapped = 0
+    repo_to_purls = {}
+
+    for dep_purl in dep_purls:
+        package = packages.get(dep_purl)
+        package = package if isinstance(package, dict) else {}
+        mapping = package.get("mapping") if isinstance(package.get("mapping"), dict) else {}
+        m_status = mapping.get("status", "unknown")
+        repo = canonical_coverage_repo(mapping.get("repository"))
+        if repo is None:
+            if m_status == "ambiguous":
+                mapping_breakdown["ambiguous"] += 1
+            else:
+                mapping_breakdown["unknown"] += 1
+            pkg_unmapped += 1
+            continue
+        mapping_breakdown["mapped"] += 1
+        mapped_count += 1
+        repo_to_purls.setdefault(repo, []).append(dep_purl)
+        raw_card = normalized_cards.get(repo)
+        card = raw_card if isinstance(raw_card, dict) else {}
+        score = scorecard_value(card)
+        if score is not None:
+            scored_pkg_count += 1
+            if score == 0:
+                pkg_zero_scores += 1
+        else:
+            pkg_unavailable_with_mapping += 1
+
+    unique_repos = sorted(repo_to_purls)
+    unique_repo_count = len(unique_repos)
+    repo_status_breakdown = {
+        "usable_score": 0,
+        "zero_scores": 0,
+        "not_found": 0,
+        "error": 0,
+        "invalid": 0,
+        "missing_or_unusable_score": 0,
+    }
+    shared_entries = []
+    for repo in unique_repos:
+        raw_card = normalized_cards.get(repo)
+        card = raw_card if isinstance(raw_card, dict) else {}
+        score = scorecard_value(card)
+        if score is not None:
+            repo_status_breakdown["usable_score"] += 1
+            if score == 0:
+                repo_status_breakdown["zero_scores"] += 1
+        else:
+            status = card.get("status")
+            if status in ("not_found", "error", "invalid"):
+                repo_status_breakdown[status] += 1
+            else:
+                repo_status_breakdown["missing_or_unusable_score"] += 1
+        purls = repo_to_purls[repo]
+        if len(purls) > 1:
+            shared_entries.append({
+                "repository": repo,
+                "dependency_version_count": len(purls),
+                "package_versions": sorted(purls),
+                "score": score,
+            })
+
+    shared_entries.sort(key=lambda item: (-item["dependency_version_count"], item["repository"]))
+    scored_repo_count = repo_status_breakdown["usable_score"]
+    return {
+        "denominators": {
+            "observed_dependency_versions": observed_count,
+            "mapped_dependency_versions": mapped_count,
+            "unique_mapped_repositories": unique_repo_count,
+        },
+        "repository_mapping_coverage": coverage_ratio(mapped_count, observed_count),
+        "package_version_scorecard_coverage": coverage_ratio(scored_pkg_count, observed_count),
+        "mapped_package_version_scorecard_coverage": coverage_ratio(scored_pkg_count, mapped_count),
+        "unique_repository_scorecard_coverage": coverage_ratio(scored_repo_count, unique_repo_count),
+        "mapping_status_breakdown": mapping_breakdown,
+        "package_version_scorecard_breakdown": {
+            "usable_score": scored_pkg_count,
+            "zero_scores": pkg_zero_scores,
+            "unavailable_with_mapping": pkg_unavailable_with_mapping,
+            "unmapped": pkg_unmapped,
+        },
+        "unique_repository_scorecard_breakdown": repo_status_breakdown,
+        "shared_repository_multiplicity": {
+            "unique_mapped_repositories": unique_repo_count,
+            "shared_repositories": len(shared_entries),
+            "dependency_versions_in_shared_repositories": sum(item["dependency_version_count"] for item in shared_entries),
+            "max_dependency_versions_per_repository": max((len(ps) for ps in repo_to_purls.values()), default=0),
+            "mean_dependency_versions_per_repository": round(mapped_count / unique_repo_count, 6) if unique_repo_count else None,
+            "shared_repositories_detail": shared_entries,
+        },
+    }
+
+
+def scorecard_coverage_comparison(data, max_depth=None):
+    """Distinguish package-version mapping, package-version Scorecard, and unique-repository coverage."""
+    data = data if isinstance(data, dict) else {}
+    raw_packages = data.get("packages")
+    if not isinstance(raw_packages, dict):
+        raw_packages = {}
+    normalized_packages = {}
+    for raw_purl, pkg in raw_packages.items():
+        if not isinstance(raw_purl, str):
+            continue
+        canon_purl = canonical_syft_purl(raw_purl)
+        if raw_purl == canon_purl or canon_purl not in normalized_packages:
+            normalized_packages[canon_purl] = pkg if isinstance(pkg, dict) else {}
+    raw_cards = data.get("scorecards")
+    if not isinstance(raw_cards, dict):
+        raw_cards = {}
+    normalized_cards = {}
+    for raw_repo, card in raw_cards.items():
+        canon = canonical_coverage_repo(raw_repo) or (
+            raw_repo.strip().lower() if isinstance(raw_repo, str) and raw_repo.strip() else None
+        )
+        if canon is None:
+            continue
+        if raw_repo == canon or canon not in normalized_cards:
+            normalized_cards[canon] = card if isinstance(card, dict) else {}
+
+    raw_projects = data.get("projects")
+    if not isinstance(raw_projects, list):
+        raw_projects = []
+    unique_projects = deduplicate_project_graphs([g for g in raw_projects if isinstance(g, dict)])
+    observed_purls = set()
+    by_ecosystem = {}
+    by_project = []
+    for graph in unique_projects:
+        root_id = graph.get("root")
+        graph_status = graph.get("status", "unknown")
+        nodes = graph.get("nodes")
+        graph_available = graph_status in ("ok", "partial") and isinstance(nodes, list) and bool(nodes)
+        if not graph_available:
+            by_project.append({
+                "root": root_id,
+                "graph_status": graph_status,
+                **summarize_coverage_subset([], normalized_packages, normalized_cards),
+            })
+            continue
+        proj_purls = sorted({
+            canonical_syft_purl(node["purl"])
+            for node in nodes
+            if isinstance(node, dict)
+            and type(node.get("depth")) is int
+            and node["depth"] > 0
+            and (max_depth is None or node["depth"] <= max_depth)
+            and isinstance(node.get("purl"), str)
+            and node["purl"].strip()
+        })
+        for dep_purl in proj_purls:
+            observed_purls.add(dep_purl)
+            package = normalized_packages.get(dep_purl, {})
+            eco = package_ecosystem(package, dep_purl)
+            by_ecosystem.setdefault(eco, set()).add(dep_purl)
+        by_project.append({
+            "root": root_id,
+            "graph_status": graph_status,
+            **summarize_coverage_subset(proj_purls, normalized_packages, normalized_cards),
+        })
+
+    return {
+        "scope": "observed dependency versions (depth >= 1; depth == 0 roots and depth == None unreachable nodes excluded)",
+        "max_depth": max_depth,
+        "overall": summarize_coverage_subset(sorted(observed_purls), normalized_packages, normalized_cards),
+        "by_ecosystem": {
+            eco: summarize_coverage_subset(sorted(purls), normalized_packages, normalized_cards)
+            for eco, purls in sorted(by_ecosystem.items())
+        },
+        "by_project": by_project,
+    }
+
+
 def analyze_dataset(data, output, good, low, max_depth=None):
     packages, cards = data["packages"], data["scorecards"]
     unique_projects = deduplicate_project_graphs(data["projects"])
@@ -852,10 +1080,12 @@ def analyze_dataset(data, output, good, low, max_depth=None):
         ({**item, "roots": sorted(item["roots"])} for item in weak_shared.values() if len(item["roots"]) > 1),
         key=lambda item: (-len(item["roots"]), item["purl"]),
     )
+    comparison = scorecard_coverage_comparison(data, max_depth=max_depth)
     result = {"collected_at": data["collected_at"], "thresholds": {"good_at_least": good, "low_below": low}, "max_depth": max_depth,
               "projects": projects, "checks_by_root_ecosystem": checks_by_ecosystem,
               "shared_observed_signals": shared_signals,
               "threshold_sensitivity": sensitivity,
+              "scorecard_coverage_comparison": comparison,
               "coverage": {"projects": len(projects),
                            "graph_status": dict(Counter(p["graph_status"] for p in projects)),
                            "unavailable_dependency_graphs": unavailable_roots,
@@ -885,6 +1115,17 @@ def analyze_dataset(data, output, good, low, max_depth=None):
               "See analysis.json for check denominators, shared package versions and threshold sensitivity."]
     if any(row["graph_status"] == "conflicting" for row in projects):
         lines.append("Conflicting duplicate root records are excluded from eligible metrics and marked conflicting/unknown.")
+    overall_cmp = comparison["overall"]
+    denoms = overall_cmp["denominators"]
+    mult = overall_cmp["shared_repository_multiplicity"]
+    lines.append(
+        "Scorecard coverage comparison (depth >= 1): "
+        f"mapping={overall_cmp['repository_mapping_coverage']['numerator']}/{denoms['observed_dependency_versions']}, "
+        f"pkg-version={overall_cmp['package_version_scorecard_coverage']['numerator']}/{denoms['observed_dependency_versions']}, "
+        f"mapped-pkg-version={overall_cmp['mapped_package_version_scorecard_coverage']['numerator']}/{denoms['mapped_dependency_versions']}, "
+        f"unique-repo={overall_cmp['unique_repository_scorecard_coverage']['numerator']}/{denoms['unique_mapped_repositories']} "
+        f"(shared_repos={mult['shared_repositories']}, max_per_repo={mult['max_dependency_versions_per_repository']})."
+    )
     (Path(output) / "report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return result
 

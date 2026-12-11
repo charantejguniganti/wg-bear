@@ -1727,5 +1727,423 @@ class EncodingAndLineEndings(unittest.TestCase):
                 raw.decode("utf-8")
 
 
+class ScorecardCoverageComparison(unittest.TestCase):
+    def make_pkg(self, system, name, version, repo, mapping_status="mapped"):
+        return {
+            "key": {"system": system, "name": name, "version": version},
+            "mapping": {"repository": repo, "status": mapping_status},
+            "osv": {"status": "ok", "ids": []},
+            "artifact": {"status": "ok"},
+            "syft_observed": True,
+        }
+
+    def test_three_denominators_multiplicity_zero_score_and_url_canonicalization(self):
+        # Dataset with:
+        # - 1 root (excluded from dependency denominators; its Scorecard 9.0 must not count)
+        # - 2 versions of pkg-mono sharing one scored repo (score=0 -> MUST count as usable!)
+        # - 2 different packages sharing one un-indexed repo with differently cased/suffixed URLs (not_found)
+        # - 1 mapped package whose repo Scorecard errored (status="error")
+        # - 1 unmapped package (mapping status="unknown")
+        # - 1 ambiguous package (mapping status="ambiguous")
+        # - 1 unreachable orphan node (depth=None -> excluded from observed dependencies)
+        root_purl = "pkg:npm/app-root@1.0.0"
+        mono_v1 = "pkg:npm/%40mono/core@1.0.0"
+        mono_v2 = "pkg:npm/%40mono/core@2.0.0"
+        shared_a = "pkg:npm/shared-a@1.0.0"
+        shared_b = "pkg:npm/shared-b@1.0.0"
+        err_dep = "pkg:npm/err-dep@1.0.0"
+        unmapped_dep = "pkg:pypi/no-repo@1.0.0"
+        ambiguous_dep = "pkg:pypi/ambig-repo@1.0.0"
+        orphan_dep = "pkg:npm/orphan-dep@1.0.0"
+
+        data = {
+            "collected_at": "2026-12-12T00:00:00Z",
+            "projects": [{
+                "root": root_purl,
+                "status": "partial",
+                "nodes": [
+                    {"purl": root_purl, "key": key("app-root", "1.0.0", "NPM"), "depth": 0},
+                    {"purl": mono_v1, "key": key("@mono/core", "1.0.0", "NPM"), "depth": 1},
+                    {"purl": mono_v2, "key": key("@mono/core", "2.0.0", "NPM"), "depth": 2},
+                    {"purl": shared_a, "key": key("shared-a", "1.0.0", "NPM"), "depth": 1},
+                    {"purl": shared_b, "key": key("shared-b", "1.0.0", "NPM"), "depth": 1},
+                    {"purl": err_dep, "key": key("err-dep", "1.0.0", "NPM"), "depth": 2},
+                    {"purl": unmapped_dep, "key": key("no-repo", "1.0.0", "PYPI"), "depth": 1},
+                    {"purl": ambiguous_dep, "key": key("ambig-repo", "1.0.0", "PYPI"), "depth": 1},
+                    {"purl": orphan_dep, "key": key("orphan-dep", "1.0.0", "NPM"), "depth": None},
+                ],
+                "edges": [],
+            }],
+            "packages": {
+                root_purl: self.make_pkg("NPM", "app-root", "1.0.0", "github.com/org/app-root"),
+                mono_v1: self.make_pkg("NPM", "@mono/core", "1.0.0", "https://github.com/Mono/Core.git/"),
+                mono_v2: self.make_pkg("NPM", "@mono/core", "2.0.0", "github.com/mono/core"),
+                shared_a: self.make_pkg("NPM", "shared-a", "1.0.0", "github.com/Shared/Missing.GIT"),
+                shared_b: self.make_pkg("NPM", "shared-b", "1.0.0", "https://github.com/shared/missing/"),
+                err_dep: self.make_pkg("NPM", "err-dep", "1.0.0", "github.com/org/err"),
+                unmapped_dep: self.make_pkg("PYPI", "no-repo", "1.0.0", None, mapping_status="unknown"),
+                ambiguous_dep: self.make_pkg("PYPI", "ambig-repo", "1.0.0", None, mapping_status="ambiguous"),
+                orphan_dep: self.make_pkg("NPM", "orphan-dep", "1.0.0", "github.com/org/orphan"),
+            },
+            "scorecards": {
+                "github.com/org/app-root": {"status": "ok", "data": {"score": 9.0, "checks": []}},
+                "github.com/mono/core": {"status": "ok", "data": {"score": 0, "checks": []}},
+                "github.com/shared/missing": {"status": "not_found", "data": None},
+                "github.com/org/err": {"status": "error", "data": None},
+                "github.com/org/orphan": {"status": "ok", "data": {"score": 8.0, "checks": []}},
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            analysis = pilot.analyze_dataset(data, tmp, 7, 5)
+            report = (Path(tmp) / "report.txt").read_text(encoding="utf-8")
+
+        cmp = analysis["scorecard_coverage_comparison"]
+        overall = cmp["overall"]
+        # 7 reachable non-root deps; 5 with usable mappings; 3 unique mapped repos.
+        self.assertEqual(overall["denominators"], {
+            "observed_dependency_versions": 7,
+            "mapped_dependency_versions": 5,
+            "unique_mapped_repositories": 3,
+        })
+        self.assertEqual(overall["repository_mapping_coverage"], {
+            "numerator": 5, "denominator": 7, "ratio": round(5 / 7, 6),
+        })
+        # Score=0 for mono_v1 and mono_v2 is usable!
+        self.assertEqual(overall["package_version_scorecard_coverage"], {
+            "numerator": 2, "denominator": 7, "ratio": round(2 / 7, 6),
+        })
+        self.assertEqual(overall["mapped_package_version_scorecard_coverage"], {
+            "numerator": 2, "denominator": 5, "ratio": round(2 / 5, 6),
+        })
+        # Only 1 of 3 unique mapped repos (github.com/mono/core) has a usable score.
+        self.assertEqual(overall["unique_repository_scorecard_coverage"], {
+            "numerator": 1, "denominator": 3, "ratio": round(1 / 3, 6),
+        })
+        self.assertEqual(overall["mapping_status_breakdown"], {"mapped": 5, "ambiguous": 1, "unknown": 1})
+        self.assertEqual(overall["package_version_scorecard_breakdown"], {
+            "usable_score": 2, "zero_scores": 2, "unavailable_with_mapping": 3, "unmapped": 2,
+        })
+        self.assertEqual(overall["unique_repository_scorecard_breakdown"], {
+            "usable_score": 1, "zero_scores": 1, "not_found": 1, "error": 1, "invalid": 0, "missing_or_unusable_score": 0,
+        })
+        mult = overall["shared_repository_multiplicity"]
+        self.assertEqual(mult["unique_mapped_repositories"], 3)
+        self.assertEqual(mult["shared_repositories"], 2)
+        self.assertEqual(mult["dependency_versions_in_shared_repositories"], 4)
+        self.assertEqual(mult["max_dependency_versions_per_repository"], 2)
+        self.assertEqual(mult["mean_dependency_versions_per_repository"], round(5 / 3, 6))
+        self.assertEqual([d["repository"] for d in mult["shared_repositories_detail"]], [
+            "github.com/mono/core", "github.com/shared/missing",
+        ])
+        self.assertIn("Scorecard coverage comparison (depth >= 1): mapping=5/7, pkg-version=2/7, mapped-pkg-version=2/5, unique-repo=1/3", report)
+
+        # Max-depth=1 excludes mono_v2 (depth 2) and err_dep (depth 2).
+        depth1 = pilot.scorecard_coverage_comparison(data, max_depth=1)["overall"]
+        self.assertEqual(depth1["denominators"], {
+            "observed_dependency_versions": 5,
+            "mapped_dependency_versions": 3,
+            "unique_mapped_repositories": 2,
+        })
+
+    def test_cross_ecosystem_go_pypi_npm_offline_comparison_and_empty_denominators(self):
+        # Verify offline Go fixture works without touching SYSTEMS live collection config.
+        self.assertEqual(set(pilot.SYSTEMS.keys()), {"PYPI", "NPM"})
+        go_root = "pkg:golang/github.com/org/service@v1.0.0"
+        go_sub_a = "pkg:golang/github.com/org/monorepo/subpkg-a@v1.2.0"
+        go_sub_b = "pkg:golang/github.com/org/monorepo/subpkg-b@v1.2.0"
+        go_unmapped = "pkg:golang/example.internal/private@v0.1.0"
+        pypi_root = "pkg:pypi/web@1.0"
+        pypi_dep = "pkg:pypi/helper@2.0"
+        npm_dep = "pkg:npm/util@3.0.0"
+
+        data = {
+            "collected_at": "2026-12-12T00:00:00Z",
+            "projects": [
+                {
+                    "root": go_root,
+                    "status": "ok",
+                    "nodes": [
+                        {"purl": go_root, "key": {"system": "GO", "name": "github.com/org/service", "version": "v1.0.0"}, "depth": 0},
+                        {"purl": go_sub_a, "key": {"system": "GO", "name": "github.com/org/monorepo/subpkg-a", "version": "v1.2.0"}, "depth": 1},
+                        {"purl": go_sub_b, "key": {"system": "GO", "name": "github.com/org/monorepo/subpkg-b", "version": "v1.2.0"}, "depth": 1},
+                        {"purl": go_unmapped, "key": {"system": "GO", "name": "example.internal/private", "version": "v0.1.0"}, "depth": 2},
+                    ],
+                    "edges": [],
+                },
+                {
+                    "root": pypi_root,
+                    "status": "ok",
+                    "nodes": [
+                        {"purl": pypi_root, "key": key("web"), "depth": 0},
+                        {"purl": pypi_dep, "key": key("helper", "2.0"), "depth": 1},
+                        {"purl": npm_dep, "key": key("util", "3.0.0", "NPM"), "depth": 1},
+                    ],
+                    "edges": [],
+                },
+            ],
+            "packages": {
+                go_root: self.make_pkg("GO", "github.com/org/service", "v1.0.0", "github.com/org/service"),
+                go_sub_a: self.make_pkg("GO", "github.com/org/monorepo/subpkg-a", "v1.2.0", "github.com/org/monorepo"),
+                go_sub_b: self.make_pkg("GO", "github.com/org/monorepo/subpkg-b", "v1.2.0", "github.com/org/monorepo"),
+                go_unmapped: self.make_pkg("GO", "example.internal/private", "v0.1.0", None, mapping_status="unknown"),
+                pypi_root: self.make_pkg("PYPI", "web", "1.0", "github.com/org/web"),
+                pypi_dep: self.make_pkg("PYPI", "helper", "2.0", "github.com/org/helper"),
+                npm_dep: self.make_pkg("NPM", "util", "3.0.0", None, mapping_status="unknown"),
+            },
+            "scorecards": {
+                "github.com/org/monorepo": {"status": "ok", "data": {"score": 7.5, "checks": []}},
+                "github.com/org/helper": {"status": "invalid", "data": None},
+            },
+        }
+        cmp = pilot.scorecard_coverage_comparison(data)
+        self.assertEqual(set(cmp["by_ecosystem"].keys()), {"GO", "NPM", "PYPI"})
+        go_cmp = cmp["by_ecosystem"]["GO"]
+        self.assertEqual(go_cmp["denominators"], {
+            "observed_dependency_versions": 3,
+            "mapped_dependency_versions": 2,
+            "unique_mapped_repositories": 1,
+        })
+        self.assertEqual(go_cmp["package_version_scorecard_coverage"]["ratio"], round(2 / 3, 6))
+        self.assertEqual(go_cmp["mapped_package_version_scorecard_coverage"]["ratio"], 1.0)
+        self.assertEqual(go_cmp["unique_repository_scorecard_coverage"]["ratio"], 1.0)
+        self.assertEqual(go_cmp["shared_repository_multiplicity"]["shared_repositories"], 1)
+
+        pypi_cmp = cmp["by_ecosystem"]["PYPI"]
+        self.assertEqual(pypi_cmp["unique_repository_scorecard_coverage"], {"numerator": 0, "denominator": 1, "ratio": 0.0})
+        self.assertEqual(pypi_cmp["unique_repository_scorecard_breakdown"]["invalid"], 1)
+
+        npm_cmp = cmp["by_ecosystem"]["NPM"]
+        self.assertEqual(npm_cmp["denominators"], {
+            "observed_dependency_versions": 1,
+            "mapped_dependency_versions": 0,
+            "unique_mapped_repositories": 0,
+        })
+        self.assertIsNone(npm_cmp["mapped_package_version_scorecard_coverage"]["ratio"])
+        self.assertIsNone(npm_cmp["unique_repository_scorecard_coverage"]["ratio"])
+
+        # Empty dataset produces None ratios rather than ZeroDivisionError.
+        empty_cmp = pilot.scorecard_coverage_comparison({"projects": [], "packages": {}, "scorecards": {}})["overall"]
+        self.assertEqual(empty_cmp["denominators"]["observed_dependency_versions"], 0)
+        self.assertIsNone(empty_cmp["repository_mapping_coverage"]["ratio"])
+        self.assertIsNone(empty_cmp["package_version_scorecard_coverage"]["ratio"])
+        self.assertIsNone(empty_cmp["unique_repository_scorecard_coverage"]["ratio"])
+
+    def test_multi_root_dedup_excluded_graphs_and_scorecard_key_variants(self):
+        # Root 1 and Root 2 share mixed-case npm dep (JSONStream@1.3.5 / jsonstream@1.3.5);
+        # Root 1 also has dep_missing_card (no Scorecard entry);
+        # Root 2 also has dep_null_score (status="ok" with score=None);
+        # Root 3 is conflicting; Root 4 is unavailable (not_found); Root 5 failed (error).
+        root_one = "pkg:npm/root-one@1.0.0"
+        root_two = "pkg:npm/root-two@1.0.0"
+        root_conflict = "pkg:pypi/conflict-root@1.0.0"
+        root_missing = "pkg:pypi/missing-root@1.0.0"
+        root_error = "pkg:pypi/error-root@1.0.0"
+        shared_mixed = "pkg:npm/JSONStream@1.3.5"
+        shared_canon = "pkg:npm/jsonstream@1.3.5"
+        dep_missing_card = "pkg:pypi/absent-card@1.0.0"
+        dep_null_score = "pkg:pypi/null-score@1.0.0"
+        conflict_only_dep = "pkg:pypi/conflict-only@1.0.0"
+
+        data = {
+            "collected_at": "2026-12-12T00:00:00Z",
+            "projects": [
+                {
+                    "root": root_one,
+                    "status": "ok",
+                    "nodes": [
+                        {"purl": root_one, "key": key("root-one", "1.0.0", "NPM"), "depth": 0},
+                        {"purl": shared_mixed, "key": key("JSONStream", "1.3.5", "NPM"), "depth": 1},
+                        {"purl": dep_missing_card, "key": key("absent-card"), "depth": 1},
+                    ],
+                    "edges": [],
+                },
+                {
+                    "root": root_two,
+                    "status": "ok",
+                    "nodes": [
+                        {"purl": root_two, "key": key("root-two", "1.0.0", "NPM"), "depth": 0},
+                        {"purl": shared_canon, "key": key("jsonstream", "1.3.5", "NPM"), "depth": 1},
+                        {"purl": dep_null_score, "key": key("null-score"), "depth": 1},
+                    ],
+                    "edges": [],
+                },
+                {
+                    "root": root_conflict,
+                    "status": "ok",
+                    "nodes": [
+                        {"purl": root_conflict, "key": key("conflict-root"), "depth": 0},
+                        {"purl": conflict_only_dep, "key": key("conflict-only"), "depth": 1},
+                    ],
+                    "edges": [],
+                },
+                {
+                    "root": root_conflict,
+                    "status": "partial",
+                    "nodes": [{"purl": root_conflict, "key": key("conflict-root"), "depth": 0}],
+                    "edges": [],
+                },
+                {"root": root_missing, "status": "not_found", "nodes": [], "edges": []},
+                {"root": root_error, "status": "error", "nodes": [], "edges": []},
+            ],
+            "packages": {
+                # Deliberately key shared_mixed with mixed-case npm to test normalized_packages lookup.
+                shared_mixed: self.make_pkg("NPM", "JSONStream", "1.3.5", "github.com/MixedCase/JSONStream"),
+                dep_missing_card: self.make_pkg("PYPI", "absent-card", "1.0.0", "github.com/test/absent-card"),
+                dep_null_score: self.make_pkg("PYPI", "null-score", "1.0.0", "github.com/test/null-score"),
+                conflict_only_dep: self.make_pkg("PYPI", "conflict-only", "1.0.0", "github.com/test/conflict-only"),
+            },
+            "scorecards": {
+                # Non-canonical mixed-case key with https:// and .GIT suffix must resolve cleanly.
+                "https://github.com/MixedCase/JSONStream.GIT": {"status": "ok", "data": {"score": 6.2, "checks": []}},
+                "github.com/test/null-score": {"status": "ok", "data": {"score": None, "checks": []}},
+                "github.com/test/conflict-only": {"status": "ok", "data": {"score": 9.0, "checks": []}},
+            },
+        }
+
+        cmp = pilot.scorecard_coverage_comparison(data)
+        overall = cmp["overall"]
+        # Conflicted/missing/error projects are excluded; shared JSONStream counted ONCE in overall & by_ecosystem.
+        self.assertEqual(overall["denominators"], {
+            "observed_dependency_versions": 3,
+            "mapped_dependency_versions": 3,
+            "unique_mapped_repositories": 3,
+        })
+        self.assertEqual(overall["package_version_scorecard_coverage"], {
+            "numerator": 1, "denominator": 3, "ratio": round(1 / 3, 6),
+        })
+        self.assertEqual(overall["unique_repository_scorecard_coverage"], {
+            "numerator": 1, "denominator": 3, "ratio": round(1 / 3, 6),
+        })
+        # One missing from scorecards + one ok with score=None => missing_or_unusable_score == 2.
+        self.assertEqual(overall["unique_repository_scorecard_breakdown"], {
+            "usable_score": 1,
+            "zero_scores": 0,
+            "not_found": 0,
+            "error": 0,
+            "invalid": 0,
+            "missing_or_unusable_score": 2,
+        })
+        # Ecosystems: only NPM (1 shared dep) and PYPI (2 deps), never conflict_only_dep!
+        self.assertEqual(set(cmp["by_ecosystem"].keys()), {"NPM", "PYPI"})
+        self.assertEqual(cmp["by_ecosystem"]["NPM"]["denominators"]["observed_dependency_versions"], 1)
+        self.assertEqual(cmp["by_ecosystem"]["NPM"]["unique_repository_scorecard_coverage"]["ratio"], 1.0)
+        self.assertEqual(cmp["by_ecosystem"]["PYPI"]["denominators"]["observed_dependency_versions"], 2)
+        self.assertEqual(cmp["by_ecosystem"]["PYPI"]["unique_repository_scorecard_coverage"]["ratio"], 0.0)
+
+        # Each eligible project counts its own dependencies independently in by_project;
+        # excluded projects appear with their status and zeroed denominators.
+        by_proj = {item["root"]: item for item in cmp["by_project"]}
+        self.assertEqual(by_proj[root_one]["denominators"]["observed_dependency_versions"], 2)
+        self.assertEqual(by_proj[root_one]["package_version_scorecard_coverage"], {
+            "numerator": 1, "denominator": 2, "ratio": 0.5,
+        })
+        self.assertEqual(by_proj[root_two]["denominators"]["observed_dependency_versions"], 2)
+        self.assertEqual(by_proj[root_two]["package_version_scorecard_coverage"], {
+            "numerator": 1, "denominator": 2, "ratio": 0.5,
+        })
+        for excluded_root, expected_status in (
+            (root_conflict, "conflicting"),
+            (root_missing, "not_found"),
+            (root_error, "error"),
+        ):
+            self.assertEqual(by_proj[excluded_root]["graph_status"], expected_status)
+            self.assertEqual(by_proj[excluded_root]["denominators"], {
+                "observed_dependency_versions": 0,
+                "mapped_dependency_versions": 0,
+                "unique_mapped_repositories": 0,
+            })
+            self.assertIsNone(by_proj[excluded_root]["unique_repository_scorecard_coverage"]["ratio"])
+
+    def test_malformed_packages_scorecards_keys_and_non_int_depths_do_not_crash(self):
+        # 1. packages=None, scorecards=None, projects=None
+        null_cmp = pilot.scorecard_coverage_comparison({"projects": None, "packages": None, "scorecards": None})
+        self.assertEqual(null_cmp["overall"]["denominators"], {
+            "observed_dependency_versions": 0,
+            "mapped_dependency_versions": 0,
+            "unique_mapped_repositories": 0,
+        })
+        self.assertIsNone(null_cmp["overall"]["unique_repository_scorecard_coverage"]["ratio"])
+        self.assertEqual(null_cmp["by_project"], [])
+
+        # 2. Malformed package keys, non-dict package/scorecard entries, and invalid depth types
+        root = "pkg:pypi/root@1.0.0"
+        valid_missing_key = "pkg:pypi/missing-key@1.0.0"
+        valid_none_key = "pkg:npm/none-key@1.0.0"
+        valid_bad_key = "pkg:golang/github.com/org/bad-key@v1.0.0"
+        none_pkg_entry = "pkg:pypi/none-entry@1.0.0"
+        bool_true_dep = "pkg:pypi/bool-true@1.0.0"
+        bool_false_dep = "pkg:pypi/bool-false@1.0.0"
+        str_depth_dep = "pkg:pypi/str-depth@1.0.0"
+        float_depth_dep = "pkg:pypi/float-depth@1.0.0"
+        neg_depth_dep = "pkg:pypi/neg-depth@1.0.0"
+
+        data = {
+            "collected_at": "2026-12-12T00:00:00Z",
+            "projects": [
+                {
+                    "root": root,
+                    "status": "ok",
+                    "nodes": [
+                        {"purl": root, "key": key("root"), "depth": 0},
+                        {"purl": valid_missing_key, "depth": 1},
+                        {"purl": valid_none_key, "depth": 1},
+                        {"purl": valid_bad_key, "depth": 1},
+                        {"purl": none_pkg_entry, "depth": 1},
+                        {"purl": bool_true_dep, "depth": True},
+                        {"purl": bool_false_dep, "depth": False},
+                        {"purl": str_depth_dep, "depth": "1"},
+                        {"purl": float_depth_dep, "depth": 1.5},
+                        {"purl": neg_depth_dep, "depth": -1},
+                        {"purl": "   ", "depth": 1},
+                        None,
+                    ],
+                    "edges": [],
+                },
+                {"root": "pkg:pypi/bad-nodes@1.0.0", "status": "ok", "nodes": "not-a-list", "edges": []},
+                None,
+            ],
+            "packages": {
+                valid_missing_key: {"mapping": {"repository": "github.com/org/missing-key", "status": "mapped"}},
+                valid_none_key: {"key": None, "mapping": {"repository": "github.com/org/none-key", "status": "mapped"}},
+                valid_bad_key: {"key": "GO", "mapping": {"repository": "github.com/org/bad-key", "status": "mapped"}},
+                none_pkg_entry: None,
+                bool_true_dep: self.make_pkg("PYPI", "bool-true", "1.0.0", "github.com/org/bool-true"),
+                str_depth_dep: self.make_pkg("PYPI", "str-depth", "1.0.0", "github.com/org/str-depth"),
+            },
+            "scorecards": {
+                "github.com/org/missing-key": {"status": "ok", "data": {"score": 8.0, "checks": []}},
+                "github.com/org/none-key": None,
+                "github.com/org/bad-key": "malformed-card",
+            },
+        }
+
+        cmp = pilot.scorecard_coverage_comparison(data)
+        overall = cmp["overall"]
+        # Only the 4 nodes with type(depth) is int and depth > 0 and non-blank purl are observed.
+        self.assertEqual(overall["denominators"], {
+            "observed_dependency_versions": 4,
+            "mapped_dependency_versions": 3,
+            "unique_mapped_repositories": 3,
+        })
+        self.assertEqual(overall["package_version_scorecard_coverage"], {
+            "numerator": 1, "denominator": 4, "ratio": 0.25,
+        })
+        self.assertEqual(overall["unique_repository_scorecard_coverage"], {
+            "numerator": 1, "denominator": 3, "ratio": round(1 / 3, 6),
+        })
+        self.assertEqual(overall["unique_repository_scorecard_breakdown"]["missing_or_unusable_score"], 2)
+        self.assertEqual(set(cmp["by_ecosystem"].keys()), {"GO", "NPM", "PYPI"})
+        self.assertEqual(cmp["by_ecosystem"]["PYPI"]["denominators"]["observed_dependency_versions"], 2)
+        self.assertEqual(cmp["by_ecosystem"]["NPM"]["denominators"]["observed_dependency_versions"], 1)
+        self.assertEqual(cmp["by_ecosystem"]["GO"]["denominators"]["observed_dependency_versions"], 1)
+
+        # Explicitly verify package_ecosystem helper with None/malformed key inputs.
+        self.assertEqual(pilot.package_ecosystem(None, valid_none_key), "NPM")
+        self.assertEqual(pilot.package_ecosystem({"key": None}, valid_missing_key), "PYPI")
+        self.assertEqual(pilot.package_ecosystem({"key": ["bad"]}, valid_bad_key), "GO")
+        self.assertEqual(pilot.package_ecosystem({"key": {"system": None}}, "pkg:cargo/serde@1.0.0"), "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()
