@@ -16,6 +16,7 @@ from pilot import (
     canonical_name,
     canonical_syft_purl,
     deduplicate_project_graphs,
+    has_osv_matches,
     now,
     read_json,
     scorecard_checks,
@@ -245,7 +246,7 @@ def ingest(args):
                  {"s": [source_ids[repo] for repo, _ in ingested_cards],
                   "c": [spec for _, spec in ingested_cards]})
     positives = [(identifier, advisory) for identifier, package in packages.items()
-                 if package["osv"]["status"] == "ok" for advisory in package["osv"]["ids"]]
+                 if has_osv_matches(package["osv"]) for advisory in package["osv"]["ids"]]
     if positives:
         gql.call("mutation($v:[IDorVulnerabilityInput!]!){ingestVulnerabilities(vulns:$v){vulnerabilityNodeID}}",
                  {"v": [{"vulnerabilityInput": {"type": "osv", "vulnerabilityID": advisory}} for advisory in sorted({a for i, a in positives})]})

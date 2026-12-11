@@ -533,11 +533,12 @@ class MissingData(unittest.TestCase):
             saved = pilot.read_json(out_dir / "dataset.json")
 
         osv_calls = [call for call in mock_http.calls if isinstance(call, tuple) and call[0] == "https://api.osv.dev/v1/querybatch"]
-        self.assertEqual(len(osv_calls), 1)
+        self.assertEqual(len(osv_calls), 2)
         sent_queries = osv_calls[0][1]["queries"]
         self.assertEqual(len(sent_queries), 100)
         packages = saved["packages"]
         sorted_ids = sorted(packages)
+        self.assertEqual(osv_calls[1][1]["queries"], [{"package": {"purl": sorted_ids[42]}, "page_token": "more-pages"}])
         self.assertEqual([query["package"]["purl"] for query in sent_queries], sorted_ids)
         self.assertEqual(packages[sorted_ids[0]]["osv"]["status"], "ok")
         self.assertEqual(packages[sorted_ids[0]]["osv"]["ids"], ["GHSA-first"])

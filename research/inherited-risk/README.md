@@ -41,10 +41,18 @@ cannot establish how common inherited risk is across either ecosystem.
    newer. Because freshness comparison relies on reported `date` metadata, a
    canonical lookup with a missing/unparseable date or an equal date does not
    supersede the initial result. OSV batch responses are validated per entry when
-   the returned result count matches the batch size so paginated, errored, or
-   malformed items stay `unknown` without discarding valid sibling results (whole
-   batches are still marked `unknown` on transport errors or length mismatches;
-   paginated OSV entries are not automatically fetched across pages). A run
+   the returned result count matches the batch size so errored or malformed items
+   stay `unknown` without discarding valid sibling results. Entries carrying
+   `next_page_token` are automatically continued via per-query `page_token`
+   continuation batches (bounded by repeated-token detection and a 20-page limit),
+   accumulating and deduplicating advisory IDs deterministically while isolating
+   continuation failures per query: completed paginated queries are marked `ok`,
+   interrupted continuations that already retrieved advisory IDs are marked
+   `incomplete` with those confirmed IDs retained (counted in
+   `osv_matched_dependencies`, `shared_observed_signals`,
+   `threshold_sensitivity`, and GUAC ingestion while still counting toward
+   `unknown_osv`), and interrupted continuations without retrieved IDs (as well as
+   whole-batch transport errors or length mismatches) remain `unknown`. A run
    reuses its saved responses; a new collection uses a new directory.
 6. Analyse check scores, inherited signals, shared package versions, threshold
    sensitivity and optional dependency-depth limits.
@@ -169,7 +177,7 @@ ingestion logs and a final verification summary are written beneath the run's
 - **Shortest observed path:** Dependency depth represents the shortest observed path from the root in the `deps.dev` graph.
 - **`--max-depth` filtering:** Passing `--max-depth 1` restricts `by_depth` and inherited dependency counts to direct dependencies only.
 - **Scorecard check summaries:** `checks_by_root_ecosystem` includes the root (depth `0`) and eligible dependency repositories within `--max-depth` (excluding deeper repositories beyond `--max-depth` when set).
-- **Unknowns remain explicit:** Unknown Scorecard scores and OSV errors/incomplete responses are counted separately and are never treated as clean results.
+- **Unknowns remain explicit:** Unknown Scorecard scores and OSV `unknown`/`incomplete` outcomes increment `unknown_scores`/`unknown_osv` and are never treated as clean results; when an `incomplete` OSV outcome already retains confirmed partial advisory IDs, those confirmed matches still contribute to `osv_matched_dependencies`, `shared_observed_signals`, `threshold_sensitivity`, and GUAC `CertifyVuln` ingestion while `unknown_osv` remains incremented.
 
 The check table includes distinct root and dependency repositories, grouped by
 the root's ecosystem (restricted to the root and eligible dependencies within
@@ -224,13 +232,14 @@ The pilot currently relies solely on `deps.dev` `GetDependencies` for graph cons
 
 ## Validation and remaining research work
 
-The offline regression suite currently contains 81 tests covering identity
+The offline regression suite currently contains 89 tests covering identity
 normalization, conflicting mappings, cycles, shortest paths, invalid or empty
-graphs, mismatched releases, missing or null Scorecard checks, OSV errors and
-per-item pagination isolation, conditional denominators, partial-graph reporting,
-root versus inherited advisory counts, duplicate-root deduplication, graph
-availability, casing recovery, cross-platform report encoding, and GUAC
-enrichment and ingestion validation.
+graphs, mismatched releases, missing or null Scorecard checks, OSV errors,
+per-item batch isolation and bounded per-query pagination, incomplete-result
+semantics, conditional denominators, partial-graph reporting, root versus
+inherited advisory counts, duplicate-root deduplication, graph availability,
+casing recovery, cross-platform report encoding, and GUAC enrichment and
+ingestion validation.
 
 The initial pilot validation passed 22 offline tests, and its live study run
 matched all 80 package versions in Syft and verified all 139 collected
