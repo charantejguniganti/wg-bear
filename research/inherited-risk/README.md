@@ -52,7 +52,11 @@ cannot establish how common inherited risk is across either ecosystem.
    `osv_matched_dependencies`, `shared_observed_signals`,
    `threshold_sensitivity`, and GUAC ingestion while still counting toward
    `unknown_osv`), and interrupted continuations without retrieved IDs (as well as
-   whole-batch transport errors or length mismatches) remain `unknown`. A run
+   whole-batch transport errors or length mismatches) remain `unknown`. Paginated
+   responses record per-advisory first-seen page metadata in `advisory_evidence`
+   (used by GUAC `CertifyVuln` attestations) and keep any failed continuation
+   metadata separate under `continuation_error` without overwriting observed
+   advisory evidence. A run
    reuses its saved responses; a new collection uses a new directory.
 6. Analyse check scores, inherited signals, shared package versions, threshold
    sensitivity and optional dependency-depth limits.
@@ -232,11 +236,11 @@ The pilot currently relies solely on `deps.dev` `GetDependencies` for graph cons
 
 ## Validation and remaining research work
 
-The offline regression suite currently contains 89 tests covering identity
+The offline regression suite currently contains 91 tests covering identity
 normalization, conflicting mappings, cycles, shortest paths, invalid or empty
 graphs, mismatched releases, missing or null Scorecard checks, OSV errors,
 per-item batch isolation and bounded per-query pagination, incomplete-result
-semantics, conditional denominators, partial-graph reporting, root versus
+semantics, per-advisory OSV page provenance, conditional denominators, partial-graph reporting, root versus
 inherited advisory counts, duplicate-root deduplication, graph availability,
 casing recovery, cross-platform report encoding, and GUAC enrichment and
 ingestion validation.

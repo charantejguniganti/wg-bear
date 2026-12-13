@@ -479,19 +479,23 @@ def valid_osv_results(response, expected):
     return entries
 
 
-def _partial_osv_record(seen_ids, evidence, page_evidence):
+def _partial_osv_record(seen_ids, evidence, page_evidence, id_evidence, continuation_error=None):
     """Build an incomplete or unknown OSV record when pagination cannot complete."""
     if seen_ids:
-        return {
+        record = {
             "status": "incomplete",
             "ids": sorted(seen_ids),
             "evidence": evidence,
             "page_evidence": page_evidence,
+            "advisory_evidence": {aid: id_evidence[aid] for aid in sorted(seen_ids)},
         }
+        if continuation_error is not None:
+            record["continuation_error"] = continuation_error
+        return record
     return {
         "status": "unknown",
         "ids": None,
-        "evidence": evidence,
+        "evidence": continuation_error if continuation_error is not None else evidence,
         "page_evidence": page_evidence,
     }
 
@@ -511,6 +515,7 @@ def fetch_osv_batches(http, identifiers, *, batch_size=100, max_pages=20):
 
         pending = []
         seen_ids = {}
+        id_evidences = {}
         seen_tokens = {}
         pages = {}
         page_evidences = {}
@@ -520,6 +525,8 @@ def fetch_osv_batches(http, identifiers, *, batch_size=100, max_pages=20):
                 out[identifier] = {"status": "unknown", "ids": None, "evidence": response["evidence"]}
             elif token:
                 seen_ids[identifier] = set(entry_ids)
+                # Preserve first-seen successful page provenance per advisory ID.
+                id_evidences[identifier] = {aid: response["evidence"] for aid in entry_ids}
                 seen_tokens[identifier] = {token}
                 pages[identifier] = 1
                 page_evidences[identifier] = [response["evidence"]]
@@ -538,6 +545,7 @@ def fetch_osv_batches(http, identifiers, *, batch_size=100, max_pages=20):
                             seen_ids[identifier],
                             page_evidences[identifier][-1],
                             page_evidences[identifier],
+                            id_evidences[identifier],
                         )
                     else:
                         active.append((identifier, token))
@@ -552,21 +560,27 @@ def fetch_osv_batches(http, identifiers, *, batch_size=100, max_pages=20):
                     for identifier, _ in active:
                         out[identifier] = _partial_osv_record(
                             seen_ids[identifier],
-                            next_resp["evidence"],
-                            page_evidences[identifier] + [next_resp["evidence"]],
+                            page_evidences[identifier][-1],
+                            page_evidences[identifier],
+                            id_evidences[identifier],
+                            continuation_error=next_resp["evidence"],
                         )
                     continue
                 for (identifier, _), entry in zip(active, next_results):
-                    pages[identifier] += 1
-                    page_evidences[identifier].append(next_resp["evidence"])
                     ok, entry_ids, next_token = parse_osv_entry(entry)
                     if not ok:
                         out[identifier] = _partial_osv_record(
                             seen_ids[identifier],
-                            next_resp["evidence"],
+                            page_evidences[identifier][-1],
                             page_evidences[identifier],
+                            id_evidences[identifier],
+                            continuation_error=next_resp["evidence"],
                         )
                         continue
+                    pages[identifier] += 1
+                    page_evidences[identifier].append(next_resp["evidence"])
+                    for aid in entry_ids:
+                        id_evidences[identifier].setdefault(aid, next_resp["evidence"])
                     seen_ids[identifier].update(entry_ids)
                     if not next_token:
                         out[identifier] = {
@@ -574,12 +588,14 @@ def fetch_osv_batches(http, identifiers, *, batch_size=100, max_pages=20):
                             "ids": sorted(seen_ids[identifier]),
                             "evidence": next_resp["evidence"],
                             "page_evidence": page_evidences[identifier],
+                            "advisory_evidence": {aid: id_evidences[identifier][aid] for aid in sorted(seen_ids[identifier])},
                         }
                     elif next_token in seen_tokens[identifier] or pages[identifier] >= max_pages:
                         out[identifier] = _partial_osv_record(
                             seen_ids[identifier],
-                            next_resp["evidence"],
+                            page_evidences[identifier][-1],
                             page_evidences[identifier],
+                            id_evidences[identifier],
                         )
                     else:
                         seen_tokens[identifier].add(next_token)
@@ -1049,6 +1065,10 @@ def main():
             package["osv"]["evidence"].pop("request", None)
             for page_ev in package["osv"].get("page_evidence") or []:
                 page_ev.pop("request", None)
+            for adv_ev in (package["osv"].get("advisory_evidence") or {}).values():
+                adv_ev.pop("request", None)
+            if isinstance(package["osv"].get("continuation_error"), dict):
+                package["osv"]["continuation_error"].pop("request", None)
         for card in data["scorecards"].values():
             if card["status"] == "ok" and isinstance(card["data"], dict):
                 card["data"] = {k: v for k, v in card["data"].items() if k in ("date", "repo", "scorecard", "score", "checks")}
