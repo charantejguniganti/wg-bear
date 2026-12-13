@@ -16,6 +16,7 @@ from pilot import (
     canonical_name,
     canonical_syft_purl,
     deduplicate_project_graphs,
+    has_osv_matches,
     now,
     read_json,
     scorecard_checks,
@@ -194,6 +195,12 @@ class GraphQL:
         return result["data"]
 
 
+def osv_advisory_evidence(osv, advisory):
+    """Return page-specific OSV evidence for an advisory when recorded, falling back to entry evidence."""
+    advisory_evidence = osv.get("advisory_evidence") or {}
+    return advisory_evidence.get(advisory) or osv["evidence"]
+
+
 def ingest(args):
     root = Path(args.run).resolve()
     output = root / "guac"
@@ -245,7 +252,7 @@ def ingest(args):
                  {"s": [source_ids[repo] for repo, _ in ingested_cards],
                   "c": [spec for _, spec in ingested_cards]})
     positives = [(identifier, advisory) for identifier, package in packages.items()
-                 if package["osv"]["status"] == "ok" for advisory in package["osv"]["ids"]]
+                 if has_osv_matches(package["osv"]) for advisory in package["osv"]["ids"]]
     if positives:
         gql.call("mutation($v:[IDorVulnerabilityInput!]!){ingestVulnerabilities(vulns:$v){vulnerabilityNodeID}}",
                  {"v": [{"vulnerabilityInput": {"type": "osv", "vulnerabilityID": advisory}} for advisory in sorted({a for i, a in positives})]})
@@ -253,10 +260,10 @@ def ingest(args):
             ingestCertifyVulns(pkgs:$p,vulnerabilities:$v,certifyVulns:$c)}""",
                  {"p": [package_ids[identifier] for identifier, advisory in positives],
                   "v": [{"vulnerabilityInput": {"type": "osv", "vulnerabilityID": advisory}} for identifier, advisory in positives],
-                  "c": [{"timeScanned": packages[identifier]["osv"]["evidence"]["collected_at"], "dbUri": "https://osv.dev",
+                  "c": [{"timeScanned": osv_advisory_evidence(packages[identifier]["osv"], advisory)["collected_at"], "dbUri": "https://osv.dev",
                          "dbVersion": "unversioned public API snapshot", "scannerUri": "https://api.osv.dev/v1/querybatch",
                          "scannerVersion": "v1", "origin": "https://api.osv.dev/v1/querybatch", "collector": "bear-pilot/" + VERSION,
-                         "documentRef": "sha256:" + packages[identifier]["osv"]["evidence"]["sha256"]} for identifier, advisory in positives]})
+                         "documentRef": "sha256:" + osv_advisory_evidence(packages[identifier]["osv"], advisory)["sha256"]} for identifier, advisory in positives]})
     response = gql.call("""{packages(pkgSpec:{}){namespaces{names{versions{purl}}}}
         IsDependency(isDependencySpec:{}){id package{namespaces{names{versions{purl}}}}
           dependencyPackage{namespaces{names{versions{purl}}}}} HasSourceAt(hasSourceAtSpec:{}){id}
